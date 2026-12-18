@@ -162,3 +162,46 @@ def persist_session_reschedule(
                     "Unable to safely persist session change"
                 ) from rollback_errors[0]
             raise DataStoreError("Unable to persist session change") from exc
+
+
+def persist_escalation_task(action: Mapping[str, Any]) -> None:
+    try:
+        action_content = (
+            json.dumps(action, ensure_ascii=False, separators=(",", ":")) + "\n"
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise DataStoreError("Unable to serialize escalation task") from exc
+
+    with _PERSISTENCE_LOCK:
+        action_log_existed = False
+        action_log_opened = False
+        try:
+            action_log_existed = ACTIONS_LOG_PATH.exists()
+            original_log_size = (
+                ACTIONS_LOG_PATH.stat().st_size if action_log_existed else 0
+            )
+            with ACTIONS_LOG_PATH.open("ab") as log_file:
+                action_log_opened = True
+                if log_file.write(action_content) != len(action_content):
+                    raise OSError("Incomplete action log write")
+                log_file.flush()
+                os.fsync(log_file.fileno())
+        except OSError as exc:
+            rollback_errors: list[OSError] = []
+            if action_log_opened:
+                try:
+                    if action_log_existed:
+                        with ACTIONS_LOG_PATH.open("r+b") as log_file:
+                            log_file.truncate(original_log_size)
+                            log_file.flush()
+                            os.fsync(log_file.fileno())
+                    else:
+                        ACTIONS_LOG_PATH.unlink(missing_ok=True)
+                except OSError as rollback_error:
+                    rollback_errors.append(rollback_error)
+
+            if rollback_errors:
+                raise DataStoreError(
+                    "Unable to safely persist escalation task"
+                ) from rollback_errors[0]
+            raise DataStoreError("Unable to persist escalation task") from exc

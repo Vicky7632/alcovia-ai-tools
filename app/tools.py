@@ -3,10 +3,16 @@ from datetime import date, datetime, timedelta, timezone
 import re
 from threading import RLock
 from typing import Any
+from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from app.data_store import DataStoreError, persist_session_reschedule
+from app.data_store import (
+    DataStoreError,
+    persist_escalation_task,
+    persist_session_reschedule,
+)
 from app.permissions import (
+    IdentityDataError,
     ToolError,
     accessible_student_ids,
     authenticate_caller,
@@ -653,6 +659,131 @@ def _reschedule_session(
                     if caller.role == "parent"
                     else None
                 ),
+            }
+        },
+    }
+
+
+def escalate_to_coach(
+    caller_id: object,
+    role: object,
+    args: object,
+    data: Mapping[str, Any],
+) -> dict[str, Any]:
+    if not isinstance(args, Mapping) or set(args) != {
+        "student_id",
+        "reason",
+        "summary",
+    }:
+        raise ToolError(
+            "invalid_request",
+            "Invalid arguments for escalate_to_coach.",
+        )
+
+    student_id = args["student_id"]
+    reason = args["reason"]
+    summary = args["summary"]
+    if (
+        not isinstance(student_id, str)
+        or not student_id
+        or student_id != student_id.strip()
+    ):
+        raise ToolError("invalid_request", "student_id must be a non-empty string.")
+    if not isinstance(reason, str) or not reason.strip():
+        raise ToolError("invalid_request", "reason must be a non-empty string.")
+    if not isinstance(summary, str) or not summary.strip():
+        raise ToolError("invalid_request", "summary must be a non-empty string.")
+
+    try:
+        caller = authenticate_caller(caller_id, role, data)
+        authorize_student_access(caller, student_id, data)
+    except IdentityDataError as exc:
+        raise ToolError("invalid_request", "Identity data is unavailable.") from exc
+
+    students = data.get("students")
+    coaches = data.get("coaches")
+    if (
+        not isinstance(students, list)
+        or any(not isinstance(record, Mapping) for record in students)
+        or not isinstance(coaches, list)
+        or any(not isinstance(record, Mapping) for record in coaches)
+    ):
+        raise ToolError("invalid_request", "Identity data is unavailable.")
+
+    matching_students = [
+        student
+        for student in students
+        if student.get("student_id") == student_id
+    ]
+    if not matching_students:
+        raise ToolError("not_found", "Student not found.")
+    if len(matching_students) != 1:
+        raise ToolError("forbidden", "Caller is not authorized to access this student.")
+
+    coach_id = matching_students[0].get("coach_id")
+    if not isinstance(coach_id, str) or not coach_id.strip():
+        raise ToolError(
+            "needs_clarification",
+            "The student's coach assignment is unavailable.",
+        )
+
+    matching_coaches = [
+        coach for coach in coaches if coach.get("coach_id") == coach_id
+    ]
+    if not matching_coaches:
+        raise ToolError("not_found", "Assigned coach not found.")
+    if len(matching_coaches) != 1:
+        raise ToolError(
+            "needs_clarification",
+            "The student's coach assignment is ambiguous.",
+        )
+    if (
+        not isinstance(matching_coaches[0].get("student_ids"), list)
+        or student_id not in matching_coaches[0]["student_ids"]
+    ):
+        raise ToolError(
+            "needs_clarification",
+            "The student's coach assignment is inconsistent.",
+        )
+
+    meta = data.get("meta")
+    timestamp = meta.get("now") if isinstance(meta, Mapping) else None
+    try:
+        _parse_aware_datetime(timestamp)
+    except ToolError as exc:
+        raise ToolError(
+            "invalid_request",
+            "Reference timestamp is unavailable.",
+        ) from exc
+
+    task_id = f"T-{uuid4().hex}"
+    action = {
+        "action": "escalate_to_coach",
+        "task_id": task_id,
+        "student_id": student_id,
+        "coach_id": coach_id,
+        "caller_id": caller.caller_id,
+        "caller_role": caller.role,
+        "reason": reason,
+        "summary": summary,
+        "timestamp": timestamp,
+    }
+    try:
+        persist_escalation_task(action)
+    except DataStoreError as exc:
+        raise ToolError(
+            "invalid_request",
+            "The escalation task could not be persisted.",
+        ) from exc
+
+    return {
+        "ok": True,
+        "data": {
+            "task": {
+                "task_id": task_id,
+                "student_id": student_id,
+                "coach_id": coach_id,
+                "reason": reason,
             }
         },
     }

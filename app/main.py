@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, StrictStr
 from app.data_store import load_dataset
 from app.permissions import ToolError
 from app.tools import (
+    escalate_to_coach,
     get_progress,
     get_roadmap,
     list_sessions,
@@ -58,6 +59,7 @@ def execute_tool(
         "get_progress",
         "search_faqs",
         "reschedule_session",
+        "escalate_to_coach",
     ):
         return ToolError("not_found", "Tool not found.").to_response()
 
@@ -92,6 +94,13 @@ def execute_tool(
             )
         if tool_name == "reschedule_session":
             return reschedule_session(
+                payload.caller_id,
+                payload.role,
+                payload.args,
+                request.app.state.dataset,
+            )
+        if tool_name == "escalate_to_coach":
+            return escalate_to_coach(
                 payload.caller_id,
                 payload.role,
                 payload.args,
