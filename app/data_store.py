@@ -216,3 +216,108 @@ def persist_escalation_task(action: Mapping[str, Any]) -> None:
 
 def persist_feedback(action: Mapping[str, Any]) -> None:
     _persist_action_log_entry(action, "feedback")
+
+
+def _read_json_snapshot(directory: Path) -> tuple[dict[str, Any], dict[str, bytes]]:
+    loaded: dict[str, Any] = {}
+    contents: dict[str, bytes] = {}
+    for key, filename in DATA_FILES.items():
+        try:
+            content = (directory / filename).read_bytes()
+            loaded[key] = json.loads(content.decode("utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise DataStoreError(f"Unable to load {filename}") from exc
+        contents[filename] = content
+    return loaded, contents
+
+
+def _prepare_replacement(path: Path, content: bytes) -> Path:
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            prefix=f".{path.name}-",
+            dir=path.parent,
+            delete=False,
+        ) as file:
+            temporary_path = Path(file.name)
+            if file.write(content) != len(content):
+                raise OSError("Incomplete reset file write")
+            file.flush()
+            os.fsync(file.fileno())
+        return temporary_path
+    except OSError:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+        raise
+
+
+def _discard_temporary_files(paths: list[Path]) -> list[OSError]:
+    errors: list[OSError] = []
+    for path in paths:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            errors.append(exc)
+    return errors
+
+
+def reset_dataset() -> dict[str, Any]:
+    with _PERSISTENCE_LOCK:
+        restored_data, snapshot_contents = _read_json_snapshot(ORIGINAL_DATA_DIR)
+        replacements = {
+            DATA_DIR / filename: snapshot_contents[filename]
+            for filename in DATA_FILES.values()
+        }
+        replacements[ACTIONS_LOG_PATH] = b""
+
+        previous_contents: dict[Path, bytes | None] = {}
+        try:
+            for path in replacements:
+                try:
+                    previous_contents[path] = path.read_bytes()
+                except FileNotFoundError:
+                    previous_contents[path] = None
+        except OSError as exc:
+            raise DataStoreError("Unable to prepare dataset reset") from exc
+
+        prepared: dict[Path, Path] = {}
+        try:
+            for path, content in replacements.items():
+                prepared[path] = _prepare_replacement(path, content)
+        except OSError as exc:
+            cleanup_errors = _discard_temporary_files(list(prepared.values()))
+            if cleanup_errors:
+                raise DataStoreError(
+                    "Unable to safely prepare dataset reset"
+                ) from cleanup_errors[0]
+            raise DataStoreError("Unable to prepare dataset reset") from exc
+
+        attempted: list[Path] = []
+        try:
+            for path, temporary_path in list(prepared.items()):
+                attempted.append(path)
+                os.replace(temporary_path, path)
+                del prepared[path]
+        except OSError as exc:
+            rollback_errors: list[OSError] = []
+            for path in reversed(attempted):
+                previous_content = previous_contents[path]
+                try:
+                    if previous_content is None:
+                        path.unlink(missing_ok=True)
+                    else:
+                        _atomic_write_bytes(path, previous_content)
+                except OSError as rollback_error:
+                    rollback_errors.append(rollback_error)
+
+            rollback_errors.extend(
+                _discard_temporary_files(list(prepared.values()))
+            )
+            if rollback_errors:
+                raise DataStoreError(
+                    "Unable to safely reset dataset"
+                ) from rollback_errors[0]
+            raise DataStoreError("Unable to reset dataset") from exc
+
+        return restored_data

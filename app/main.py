@@ -7,7 +7,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, StrictStr
 
-from app.data_store import load_dataset
+from app.data_store import DataStoreError, load_dataset, reset_dataset
 from app.permissions import ToolError
 from app.tools import (
     escalate_to_coach,
@@ -214,6 +214,26 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 
 app = FastAPI(title="Alcovia AI Tools", lifespan=lifespan)
+
+
+@app.post("/reset")
+def reset(request: Request) -> dict[str, Any]:
+    try:
+        restored_data = reset_dataset()
+    except DataStoreError:
+        return {
+            "ok": False,
+            "error": {
+                "code": "invalid_request",
+                "message": "Unable to reset the dataset.",
+            },
+        }
+
+    request.app.state.dataset = restored_data
+    return {
+        "ok": True,
+        "data": {"message": "Dataset reset successfully."},
+    }
 
 
 @app.exception_handler(RequestValidationError)
