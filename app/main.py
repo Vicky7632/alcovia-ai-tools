@@ -21,6 +21,184 @@ from app.tools import (
 )
 
 
+TOOL_DEFINITIONS: list[dict[str, Any]] = [
+    {
+        "name": "list_students",
+        "description": (
+            "List students the authenticated caller may access. Optionally filter "
+            "the results by a name substring."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Optional name substring to filter accessible students.",
+                }
+            },
+            "required": [],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_roadmap",
+        "description": (
+            "Retrieve goals and milestones for a student the caller is authorized "
+            "to access."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "student_id": {
+                    "type": "string",
+                    "description": "ID of the student whose roadmap is requested.",
+                }
+            },
+            "required": ["student_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "list_sessions",
+        "description": (
+            "List sessions for an authorized student, optionally filtering to "
+            "upcoming or past sessions."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "student_id": {
+                    "type": "string",
+                    "description": "ID of the student whose sessions are requested.",
+                },
+                "status": {
+                    "type": "string",
+                    "enum": ["upcoming", "past"],
+                    "description": "Optional time-based session filter.",
+                },
+            },
+            "required": ["student_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_progress",
+        "description": (
+            "Retrieve progress entries for a student the caller is authorized to "
+            "access, optionally within inclusive date boundaries."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "student_id": {
+                    "type": "string",
+                    "description": "ID of the student whose progress is requested.",
+                },
+                "from": {
+                    "type": "string",
+                    "description": "Optional inclusive start date: YYYY-MM-DD or DD/MM/YYYY.",
+                },
+                "to": {
+                    "type": "string",
+                    "description": "Optional inclusive end date: YYYY-MM-DD or DD/MM/YYYY.",
+                },
+            },
+            "required": ["student_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "search_faqs",
+        "description": (
+            "Search visible FAQ questions and answers for a caller-authenticated "
+            "user. Internal FAQs are visible only to coaches."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Non-empty search text for FAQ questions or answers.",
+                }
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "reschedule_session",
+        "description": (
+            "Reschedule an eligible scheduled session. Provide an ISO 8601 datetime "
+            "with a timezone; authorization, notice cutoff, blackout dates, and "
+            "schedule conflicts are checked."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "session_id": {
+                    "type": "string",
+                    "description": "ID of the session to reschedule.",
+                },
+                "new_datetime": {
+                    "type": "string",
+                    "description": "New start time as an ISO 8601 datetime with timezone.",
+                },
+            },
+            "required": ["session_id", "new_datetime"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "escalate_to_coach",
+        "description": (
+            "Create an escalation task for the assigned coach of an authorized "
+            "student. The coach is resolved from the student record."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "student_id": {
+                    "type": "string",
+                    "description": "ID of the student whose case should be escalated.",
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "Short reason for the escalation.",
+                },
+                "summary": {
+                    "type": "string",
+                    "description": "Context for the assigned coach.",
+                },
+            },
+            "required": ["student_id", "reason", "summary"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "log_feedback",
+        "description": (
+            "Record feedback or a complaint for a student the caller is authorized "
+            "to access. The feedback text is stored and is not included in the response."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "student_id": {
+                    "type": "string",
+                    "description": "ID of the student associated with the feedback.",
+                },
+                "text": {
+                    "type": "string",
+                    "description": "Non-empty feedback or complaint text.",
+                },
+            },
+            "required": ["student_id", "text"],
+            "additionalProperties": False,
+        },
+    },
+]
+
+
 class ToolRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -45,6 +223,11 @@ async def invalid_request_handler(
 ) -> JSONResponse:
     response = ToolError("invalid_request", "Invalid request.")
     return JSONResponse(status_code=400, content=response.to_response())
+
+
+@app.get("/tools")
+def list_tools() -> dict[str, Any]:
+    return {"tools": TOOL_DEFINITIONS}
 
 
 @app.post("/tools/{tool_name}")
