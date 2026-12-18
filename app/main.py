@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, StrictStr
 
 from app.data_store import load_dataset
 from app.permissions import ToolError
-from app.tools import list_students
+from app.tools import get_roadmap, list_students
 
 
 class ToolRequest(BaseModel):
@@ -44,11 +44,18 @@ def execute_tool(
     payload: ToolRequest,
     request: Request,
 ) -> dict[str, Any]:
-    if tool_name != "list_students":
+    if tool_name not in ("list_students", "get_roadmap"):
         return ToolError("not_found", "Tool not found.").to_response()
 
     try:
-        return list_students(
+        if tool_name == "list_students":
+            return list_students(
+                payload.caller_id,
+                payload.role,
+                payload.args,
+                request.app.state.dataset,
+            )
+        return get_roadmap(
             payload.caller_id,
             payload.role,
             payload.args,
