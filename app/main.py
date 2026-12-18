@@ -14,6 +14,7 @@ from app.tools import (
     get_roadmap,
     list_sessions,
     list_students,
+    reschedule_session,
     search_faqs,
 )
 
@@ -56,6 +57,7 @@ def execute_tool(
         "list_sessions",
         "get_progress",
         "search_faqs",
+        "reschedule_session",
     ):
         return ToolError("not_found", "Tool not found.").to_response()
 
@@ -83,6 +85,13 @@ def execute_tool(
             )
         if tool_name == "search_faqs":
             return search_faqs(
+                payload.caller_id,
+                payload.role,
+                payload.args,
+                request.app.state.dataset,
+            )
+        if tool_name == "reschedule_session":
+            return reschedule_session(
                 payload.caller_id,
                 payload.role,
                 payload.args,

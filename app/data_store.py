@@ -1,6 +1,9 @@
 import json
+import os
 import shutil
 import tempfile
+import threading
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +23,8 @@ DATA_FILES = {
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT_ROOT / "data"
 ORIGINAL_DATA_DIR = PROJECT_ROOT / "data_original"
+ACTIONS_LOG_PATH = PROJECT_ROOT / "actions_log.jsonl"
+_PERSISTENCE_LOCK = threading.RLock()
 
 
 class DataStoreError(RuntimeError):
@@ -77,3 +82,83 @@ def load_dataset(
     loaded = _read_json_files(data_dir)
     _ensure_original_snapshot(data_dir, original_dir)
     return loaded
+
+
+def _atomic_write_bytes(path: Path, content: bytes) -> None:
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            prefix=f".{path.name}-",
+            dir=path.parent,
+            delete=False,
+        ) as file:
+            temporary_path = Path(file.name)
+            file.write(content)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary_path, path)
+        temporary_path = None
+    finally:
+        if temporary_path is not None and temporary_path.exists():
+            temporary_path.unlink()
+
+
+def persist_session_reschedule(
+    sessions: list[Mapping[str, Any]],
+    action: Mapping[str, Any],
+) -> None:
+    try:
+        sessions_content = (
+            json.dumps(sessions, ensure_ascii=False, indent=2) + "\n"
+        ).encode("utf-8")
+        action_content = (
+            json.dumps(action, ensure_ascii=False, separators=(",", ":")) + "\n"
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise DataStoreError("Unable to serialize session change") from exc
+
+    sessions_path = DATA_DIR / DATA_FILES["sessions"]
+    with _PERSISTENCE_LOCK:
+        sessions_written = False
+        action_log_opened = False
+        try:
+            action_log_existed = ACTIONS_LOG_PATH.exists()
+            original_sessions = sessions_path.read_bytes()
+            original_log_size = (
+                ACTIONS_LOG_PATH.stat().st_size if action_log_existed else 0
+            )
+            _atomic_write_bytes(sessions_path, sessions_content)
+            sessions_written = True
+
+            with ACTIONS_LOG_PATH.open("ab") as log_file:
+                action_log_opened = True
+                if log_file.write(action_content) != len(action_content):
+                    raise OSError("Incomplete action log write")
+                log_file.flush()
+                os.fsync(log_file.fileno())
+        except OSError as exc:
+            rollback_errors: list[OSError] = []
+            if action_log_opened:
+                try:
+                    if action_log_existed:
+                        with ACTIONS_LOG_PATH.open("r+b") as log_file:
+                            log_file.truncate(original_log_size)
+                            log_file.flush()
+                            os.fsync(log_file.fileno())
+                    elif ACTIONS_LOG_PATH.exists():
+                        ACTIONS_LOG_PATH.unlink()
+                except OSError as rollback_error:
+                    rollback_errors.append(rollback_error)
+
+            if sessions_written:
+                try:
+                    _atomic_write_bytes(sessions_path, original_sessions)
+                except OSError as rollback_error:
+                    rollback_errors.append(rollback_error)
+
+            if rollback_errors:
+                raise DataStoreError(
+                    "Unable to safely persist session change"
+                ) from rollback_errors[0]
+            raise DataStoreError("Unable to persist session change") from exc

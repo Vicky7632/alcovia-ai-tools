@@ -1,8 +1,11 @@
-from collections.abc import Mapping
-from datetime import date, datetime
+from collections.abc import Mapping, MutableMapping
+from datetime import date, datetime, timedelta, timezone
 import re
+from threading import RLock
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from app.data_store import DataStoreError, persist_session_reschedule
 from app.permissions import (
     ToolError,
     accessible_student_ids,
@@ -12,6 +15,23 @@ from app.permissions import (
 
 
 STUDENT_FIELDS = ("student_id", "name", "grade", "coach_id", "status")
+_RESCHEDULE_DATETIME_PATTERN = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+    r"(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})"
+)
+_RESCHEDULE_CUTOFF = timedelta(hours=12)
+_SESSION_RESCHEDULE_LOCK = RLock()
+_SESSION_DUPLICATE_FIELDS = (
+    "session_id",
+    "student_id",
+    "mentor_id",
+    "start",
+    "duration_min",
+    "status",
+    "type",
+    "mentor_name",
+    "summary_for_family",
+)
 
 
 def list_students(
@@ -376,5 +396,263 @@ def search_faqs(
                 }
                 for faq in matching_faqs
             ]
+        },
+    }
+
+
+def _parse_reschedule_datetime(value: object) -> datetime:
+    if not isinstance(value, str) or not _RESCHEDULE_DATETIME_PATTERN.fullmatch(value):
+        raise ToolError(
+            "invalid_request",
+            "new_datetime must be an ISO 8601 timestamp with a timezone.",
+        )
+    return _parse_aware_datetime(value)
+
+
+def _intersects_winter_break(start: datetime, end: datetime) -> bool:
+    try:
+        local_timezone = ZoneInfo("Asia/Kolkata")
+    except ZoneInfoNotFoundError as exc:
+        raise ToolError(
+            "invalid_request",
+            "The scheduling timezone is unavailable.",
+        ) from exc
+
+    try:
+        local_start = start.astimezone(local_timezone)
+        local_end = end.astimezone(local_timezone)
+        start_utc = start.astimezone(timezone.utc)
+        end_utc = end.astimezone(timezone.utc)
+        for year in range(max(1, local_start.year - 1), local_end.year + 1):
+            blackout_start = datetime(year, 12, 30, tzinfo=local_timezone)
+            blackout_end = (
+                datetime.max.replace(tzinfo=local_timezone)
+                if year == 9999
+                else datetime(year + 1, 1, 4, tzinfo=local_timezone)
+            )
+            if (
+                start_utc < blackout_end.astimezone(timezone.utc)
+                and end_utc > blackout_start.astimezone(timezone.utc)
+            ):
+                return True
+    except (OverflowError, ValueError) as exc:
+        raise ToolError(
+            "invalid_request",
+            "The requested session time is outside the supported range.",
+        ) from exc
+    return False
+
+
+def _as_utc(
+    value: datetime,
+    message: str = "Session data is unavailable.",
+) -> datetime:
+    try:
+        return value.astimezone(timezone.utc)
+    except (OverflowError, ValueError) as exc:
+        raise ToolError("invalid_request", message) from exc
+
+
+def _session_end(start: datetime, duration_min: int) -> datetime:
+    try:
+        return start + timedelta(minutes=duration_min)
+    except (OverflowError, ValueError) as exc:
+        raise ToolError(
+            "invalid_request",
+            "Session data is unavailable.",
+        ) from exc
+
+
+def reschedule_session(
+    caller_id: object,
+    role: object,
+    args: object,
+    data: MutableMapping[str, Any],
+) -> dict[str, Any]:
+    with _SESSION_RESCHEDULE_LOCK:
+        return _reschedule_session(caller_id, role, args, data)
+
+
+def _reschedule_session(
+    caller_id: object,
+    role: object,
+    args: object,
+    data: MutableMapping[str, Any],
+) -> dict[str, Any]:
+    if (
+        not isinstance(args, Mapping)
+        or set(args) != {"session_id", "new_datetime"}
+    ):
+        raise ToolError(
+            "invalid_request",
+            "Invalid arguments for reschedule_session.",
+        )
+
+    session_id = args["session_id"]
+    if (
+        not isinstance(session_id, str)
+        or not session_id
+        or session_id != session_id.strip()
+    ):
+        raise ToolError("invalid_request", "session_id must be a non-empty string.")
+    new_datetime = args["new_datetime"]
+    new_start = _parse_reschedule_datetime(new_datetime)
+
+    caller = authenticate_caller(caller_id, role, data)
+    sessions = data.get("sessions")
+    if not isinstance(sessions, list) or any(
+        not isinstance(session, Mapping) for session in sessions
+    ):
+        raise ToolError("invalid_request", "Session data is unavailable.")
+
+    matching_sessions = [
+        session for session in sessions if session.get("session_id") == session_id
+    ]
+    if not matching_sessions:
+        raise ToolError("not_found", "Session not found.")
+    reference_session = matching_sessions[0]
+    if any(
+        any(
+            match.get(field) != reference_session.get(field)
+            for field in _SESSION_DUPLICATE_FIELDS
+        )
+        for match in matching_sessions[1:]
+    ):
+        raise ToolError(
+            "needs_clarification",
+            "Session records with this ID are inconsistent.",
+        )
+
+    session = reference_session
+    student_id = session.get("student_id")
+    authorize_student_access(caller, student_id, data)
+
+    if session.get("status") != "scheduled":
+        raise ToolError("invalid_request", "Only scheduled sessions can be rescheduled.")
+
+    session_start = _parse_aware_datetime(session.get("start"))
+    meta = data.get("meta")
+    if not isinstance(meta, Mapping):
+        raise ToolError("invalid_request", "Reference timestamp is unavailable.")
+    now = _parse_aware_datetime(meta.get("now"))
+    if session_start <= now or session_start - now < _RESCHEDULE_CUTOFF:
+        raise ToolError(
+            "invalid_request",
+            "The session is inside the rescheduling cutoff.",
+        )
+    if new_start <= now:
+        raise ToolError("invalid_request", "new_datetime must be in the future.")
+    if new_start == session_start:
+        raise ToolError("invalid_request", "Choose a different session time.")
+
+    duration_min = session.get("duration_min")
+    mentor_id = session.get("mentor_id")
+    summary_for_family = session.get("summary_for_family")
+    if (
+        not isinstance(session.get("type"), str)
+        or not isinstance(session.get("mentor_name"), str)
+        or (
+            summary_for_family is not None
+            and not isinstance(summary_for_family, str)
+        )
+    ):
+        raise ToolError("invalid_request", "Session data is unavailable.")
+    if (
+        type(duration_min) is not int
+        or duration_min <= 0
+        or not isinstance(mentor_id, str)
+        or not mentor_id
+    ):
+        raise ToolError("invalid_request", "Session data is unavailable.")
+
+    new_start_utc = _as_utc(
+        new_start,
+        "new_datetime is outside the supported range.",
+    )
+    new_end_utc = _session_end(new_start_utc, duration_min)
+    if _intersects_winter_break(new_start_utc, new_end_utc):
+        raise ToolError("invalid_request", "The selected time is unavailable.")
+
+    for other in sessions:
+        other_session_id = other.get("session_id")
+        other_mentor_id = other.get("mentor_id")
+        other_status = other.get("status")
+        if (
+            not isinstance(other_session_id, str)
+            or not other_session_id
+            or not isinstance(other_mentor_id, str)
+            or not other_mentor_id
+            or other_status not in ("scheduled", "completed", "cancelled")
+        ):
+            raise ToolError("invalid_request", "Session data is unavailable.")
+        if (
+            other_session_id == session_id
+            or other_mentor_id != mentor_id
+            or other_status != "scheduled"
+        ):
+            continue
+        other_start = _as_utc(
+            _parse_aware_datetime(other.get("start"))
+        )
+        other_duration = other.get("duration_min")
+        if type(other_duration) is not int or other_duration <= 0:
+            raise ToolError("invalid_request", "Session data is unavailable.")
+        other_end = _session_end(other_start, other_duration)
+        if new_start_utc < other_end and new_end_utc > other_start:
+            raise ToolError(
+                "invalid_request",
+                "The selected time conflicts with the mentor's schedule.",
+            )
+
+    updated_sessions: list[Mapping[str, Any]] = []
+    updated_session: Mapping[str, Any] | None = None
+    for current in sessions:
+        if current.get("session_id") == session_id:
+            updated = dict(current)
+            updated["start"] = new_datetime
+            updated_sessions.append(updated)
+            updated_session = updated
+        else:
+            updated_sessions.append(current)
+    if updated_session is None:
+        raise ToolError("not_found", "Session not found.")
+
+    action = {
+        "action": "reschedule_session",
+        "session_id": session_id,
+        "caller_id": caller.caller_id,
+        "caller_role": caller.role,
+        "old_start": session["start"],
+        "new_start": new_datetime,
+        "timestamp": meta["now"],
+    }
+    # The FAQ's monthly cap cannot be enforced without historical usage data.
+    try:
+        persist_session_reschedule(updated_sessions, action)
+    except DataStoreError as exc:
+        raise ToolError(
+            "invalid_request",
+            "The session change could not be persisted.",
+        ) from exc
+
+    data["sessions"] = updated_sessions
+
+    return {
+        "ok": True,
+        "data": {
+            "session": {
+                "session_id": updated_session["session_id"],
+                "student_id": updated_session["student_id"],
+                "type": updated_session["type"],
+                "mentor_name": updated_session["mentor_name"],
+                "start": updated_session["start"],
+                "duration_min": updated_session["duration_min"],
+                "status": updated_session["status"],
+                "summary": (
+                    updated_session.get("summary_for_family") or None
+                    if caller.role == "parent"
+                    else None
+                ),
+            }
         },
     }
