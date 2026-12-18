@@ -1,5 +1,6 @@
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import date, datetime
+import re
 from typing import Any
 
 from app.permissions import (
@@ -202,6 +203,94 @@ def list_sessions(
                     ),
                 }
                 for session in unique_sessions
+            ]
+        },
+    }
+
+
+def _parse_progress_date(value: object) -> date:
+    if not isinstance(value, str):
+        raise ToolError(
+            "invalid_request",
+            "Dates must use YYYY-MM-DD or DD/MM/YYYY.",
+        )
+
+    try:
+        if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+            return date.fromisoformat(value)
+        if re.fullmatch(r"[0-9]{2}/[0-9]{2}/[0-9]{4}", value):
+            return datetime.strptime(value, "%d/%m/%Y").date()
+    except ValueError as exc:
+        raise ToolError(
+            "invalid_request",
+            "Dates must use YYYY-MM-DD or DD/MM/YYYY.",
+        ) from exc
+
+    raise ToolError(
+        "invalid_request",
+        "Dates must use YYYY-MM-DD or DD/MM/YYYY.",
+    )
+
+
+def get_progress(
+    caller_id: object,
+    role: object,
+    args: object,
+    data: Mapping[str, Any],
+) -> dict[str, Any]:
+    if (
+        not isinstance(args, Mapping)
+        or "student_id" not in args
+        or any(key not in ("student_id", "from", "to") for key in args)
+    ):
+        raise ToolError("invalid_request", "Invalid arguments for get_progress.")
+
+    student_id = args["student_id"]
+    if (
+        not isinstance(student_id, str)
+        or not student_id
+        or student_id != student_id.strip()
+    ):
+        raise ToolError("invalid_request", "student_id must be a non-empty string.")
+
+    from_date = _parse_progress_date(args["from"]) if "from" in args else None
+    to_date = _parse_progress_date(args["to"]) if "to" in args else None
+    if from_date is not None and to_date is not None and from_date > to_date:
+        raise ToolError("invalid_request", "'from' date must not be later than 'to'.")
+
+    caller = authenticate_caller(caller_id, role, data)
+    authorize_student_access(caller, student_id, data)
+
+    logs = data.get("progress_logs")
+    if not isinstance(logs, list):
+        raise ToolError("invalid_request", "Progress log data is unavailable.")
+
+    matching_logs: list[tuple[date, Mapping[str, Any]]] = []
+    for log in logs:
+        if not isinstance(log, Mapping):
+            raise ToolError("invalid_request", "Progress log data is unavailable.")
+        if log.get("student_id") != student_id:
+            continue
+
+        log_date = _parse_progress_date(log.get("date"))
+        if from_date is not None and log_date < from_date:
+            continue
+        if to_date is not None and log_date > to_date:
+            continue
+        matching_logs.append((log_date, log))
+
+    matching_logs.sort(key=lambda item: item[0])
+    return {
+        "ok": True,
+        "data": {
+            "entries": [
+                {
+                    "log_id": log["log_id"],
+                    "student_id": log["student_id"],
+                    "date": log_date.isoformat(),
+                    "text": log["text"],
+                }
+                for log_date, log in matching_logs
             ]
         },
     }
