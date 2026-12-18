@@ -294,3 +294,87 @@ def get_progress(
             ]
         },
     }
+
+
+def search_faqs(
+    caller_id: object,
+    role: object,
+    args: object,
+    data: Mapping[str, Any],
+) -> dict[str, Any]:
+    if not isinstance(args, Mapping) or set(args) != {"query"}:
+        raise ToolError("invalid_request", "Invalid arguments for search_faqs.")
+
+    query = args["query"]
+    if not isinstance(query, str) or not query.strip():
+        raise ToolError("invalid_request", "query must be a non-empty string.")
+
+    caller = authenticate_caller(caller_id, role, data)
+    faqs = data.get("faqs")
+    if not isinstance(faqs, list):
+        raise ToolError("invalid_request", "FAQ data is unavailable.")
+
+    current_by_question: dict[str, tuple[date, Mapping[str, Any]]] = {}
+    for faq in faqs:
+        if not isinstance(faq, Mapping):
+            raise ToolError("invalid_request", "FAQ data is unavailable.")
+
+        audience = faq.get("audience")
+        if audience == "internal" and caller.role != "coach":
+            continue
+        if audience not in ("all", "internal"):
+            continue
+
+        question = faq.get("question")
+        answer = faq.get("answer")
+        updated_at = faq.get("updated_at")
+        if (
+            not isinstance(question, str)
+            or not isinstance(answer, str)
+            or not isinstance(updated_at, str)
+        ):
+            raise ToolError("invalid_request", "FAQ data is unavailable.")
+
+        try:
+            updated_date = date.fromisoformat(updated_at)
+        except ValueError as exc:
+            raise ToolError("invalid_request", "FAQ data is unavailable.") from exc
+
+        question_key = " ".join(question.split()).casefold()
+        existing = current_by_question.get(question_key)
+        # A newer updated_at replaces older entries with the same question.
+        if existing is None or updated_date > existing[0]:
+            current_by_question[question_key] = (updated_date, faq)
+
+    normalized_query = " ".join(query.split()).casefold()
+    matching_faqs = [
+        faq
+        for _, faq in current_by_question.values()
+        if normalized_query in " ".join(faq["question"].split()).casefold()
+        or normalized_query in " ".join(faq["answer"].split()).casefold()
+    ]
+    matching_faqs.sort(
+        key=lambda faq: (
+            0
+            if " ".join(faq["question"].split()).casefold() == normalized_query
+            else 1
+            if normalized_query
+            in " ".join(faq["question"].split()).casefold()
+            else 2
+        )
+    )
+
+    return {
+        "ok": True,
+        "data": {
+            "results": [
+                {
+                    "faq_id": faq["faq_id"],
+                    "question": faq["question"],
+                    "answer": faq["answer"],
+                    "updated_at": faq["updated_at"],
+                }
+                for faq in matching_faqs
+            ]
+        },
+    }

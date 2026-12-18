@@ -9,7 +9,13 @@ from pydantic import BaseModel, ConfigDict, StrictStr
 
 from app.data_store import load_dataset
 from app.permissions import ToolError
-from app.tools import get_progress, get_roadmap, list_sessions, list_students
+from app.tools import (
+    get_progress,
+    get_roadmap,
+    list_sessions,
+    list_students,
+    search_faqs,
+)
 
 
 class ToolRequest(BaseModel):
@@ -49,6 +55,7 @@ def execute_tool(
         "get_roadmap",
         "list_sessions",
         "get_progress",
+        "search_faqs",
     ):
         return ToolError("not_found", "Tool not found.").to_response()
 
@@ -69,6 +76,13 @@ def execute_tool(
             )
         if tool_name == "get_progress":
             return get_progress(
+                payload.caller_id,
+                payload.role,
+                payload.args,
+                request.app.state.dataset,
+            )
+        if tool_name == "search_faqs":
+            return search_faqs(
                 payload.caller_id,
                 payload.role,
                 payload.args,
