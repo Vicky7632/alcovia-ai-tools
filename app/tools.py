@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from app.data_store import (
     DataStoreError,
     persist_escalation_task,
+    persist_feedback,
     persist_session_reschedule,
 )
 from app.permissions import (
@@ -784,6 +785,71 @@ def escalate_to_coach(
                 "student_id": student_id,
                 "coach_id": coach_id,
                 "reason": reason,
+            }
+        },
+    }
+
+
+def log_feedback(
+    caller_id: object,
+    role: object,
+    args: object,
+    data: Mapping[str, Any],
+) -> dict[str, Any]:
+    if not isinstance(args, Mapping) or set(args) != {"student_id", "text"}:
+        raise ToolError("invalid_request", "Invalid arguments for log_feedback.")
+
+    student_id = args["student_id"]
+    text = args["text"]
+    if (
+        not isinstance(student_id, str)
+        or not student_id
+        or student_id != student_id.strip()
+    ):
+        raise ToolError("invalid_request", "student_id must be a non-empty string.")
+    if not isinstance(text, str) or not text.strip():
+        raise ToolError("invalid_request", "text must be a non-empty string.")
+
+    try:
+        caller = authenticate_caller(caller_id, role, data)
+        authorize_student_access(caller, student_id, data)
+    except IdentityDataError as exc:
+        raise ToolError("invalid_request", "Identity data is unavailable.") from exc
+
+    meta = data.get("meta")
+    timestamp = meta.get("now") if isinstance(meta, Mapping) else None
+    try:
+        _parse_aware_datetime(timestamp)
+    except ToolError as exc:
+        raise ToolError(
+            "invalid_request",
+            "Reference timestamp is unavailable.",
+        ) from exc
+
+    feedback_id = f"FB-{uuid4().hex}"
+    action = {
+        "action": "log_feedback",
+        "feedback_id": feedback_id,
+        "student_id": student_id,
+        "caller_id": caller.caller_id,
+        "caller_role": caller.role,
+        "text": text,
+        "timestamp": timestamp,
+    }
+    try:
+        persist_feedback(action)
+    except DataStoreError as exc:
+        raise ToolError(
+            "invalid_request",
+            "The feedback could not be persisted.",
+        ) from exc
+
+    return {
+        "ok": True,
+        "data": {
+            "feedback": {
+                "feedback_id": feedback_id,
+                "student_id": student_id,
             }
         },
     }

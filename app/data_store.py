@@ -164,13 +164,16 @@ def persist_session_reschedule(
             raise DataStoreError("Unable to persist session change") from exc
 
 
-def persist_escalation_task(action: Mapping[str, Any]) -> None:
+def _persist_action_log_entry(
+    action: Mapping[str, Any],
+    action_description: str,
+) -> None:
     try:
         action_content = (
             json.dumps(action, ensure_ascii=False, separators=(",", ":")) + "\n"
         ).encode("utf-8")
     except (TypeError, ValueError) as exc:
-        raise DataStoreError("Unable to serialize escalation task") from exc
+        raise DataStoreError(f"Unable to serialize {action_description}") from exc
 
     with _PERSISTENCE_LOCK:
         action_log_existed = False
@@ -202,6 +205,14 @@ def persist_escalation_task(action: Mapping[str, Any]) -> None:
 
             if rollback_errors:
                 raise DataStoreError(
-                    "Unable to safely persist escalation task"
+                    f"Unable to safely persist {action_description}"
                 ) from rollback_errors[0]
-            raise DataStoreError("Unable to persist escalation task") from exc
+            raise DataStoreError(f"Unable to persist {action_description}") from exc
+
+
+def persist_escalation_task(action: Mapping[str, Any]) -> None:
+    _persist_action_log_entry(action, "escalation task")
+
+
+def persist_feedback(action: Mapping[str, Any]) -> None:
+    _persist_action_log_entry(action, "feedback")

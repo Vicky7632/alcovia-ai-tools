@@ -13,6 +13,7 @@ from app.tools import (
     escalate_to_coach,
     get_progress,
     get_roadmap,
+    log_feedback,
     list_sessions,
     list_students,
     reschedule_session,
@@ -60,6 +61,7 @@ def execute_tool(
         "search_faqs",
         "reschedule_session",
         "escalate_to_coach",
+        "log_feedback",
     ):
         return ToolError("not_found", "Tool not found.").to_response()
 
@@ -101,6 +103,13 @@ def execute_tool(
             )
         if tool_name == "escalate_to_coach":
             return escalate_to_coach(
+                payload.caller_id,
+                payload.role,
+                payload.args,
+                request.app.state.dataset,
+            )
+        if tool_name == "log_feedback":
+            return log_feedback(
                 payload.caller_id,
                 payload.role,
                 payload.args,
